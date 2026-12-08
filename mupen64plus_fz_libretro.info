@@ -1,0 +1,9 @@
+display_name = "Nintendo - Nintendo 64 (Mupen64Plus FZ experimental)"
+corename = "Mupen64Plus FZ (experimental)"
+systemname = "Nintendo 64"
+systemid = "nintendo_64"
+manufacturer = "Nintendo"
+categories = "Emulator"
+supported_extensions = "z64|n64|v64"
+supports_no_game = "false"
+firmware_count = 0
