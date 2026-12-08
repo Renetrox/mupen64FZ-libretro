@@ -39,6 +39,8 @@ static void (*bind_framebuffer)(unsigned, unsigned);
 static void (*get_integer)(unsigned, int *);
 enum { GL_FRAMEBUFFER_TARGET = 0x8D40, GL_FRAMEBUFFER_BINDING_QUERY = 0x8CA6 };
 static unsigned frameskip, frames_to_skip;
+static bool video_trace;
+static unsigned trace_vi, trace_swaps;
 static bool loading_state, state_loaded, at_vi;
 static char directory[PATH_MAX];
 static struct plugin {
@@ -171,7 +173,12 @@ static m64p_error get_attribute(m64p_GLattr attr, int *value)
     }
     return M64ERR_SUCCESS;
 }
-static m64p_error swap_buffers(void) { presented = true; return M64ERR_SUCCESS; }
+static m64p_error swap_buffers(void)
+{
+    presented = true;
+    if (video_trace) ++trace_swaps;
+    return M64ERR_SUCCESS;
+}
 static uint32_t framebuffer(void) { return ready ? hardware.get_current_framebuffer() : 0; }
 static m64p_video_extension_functions video_extension = {
     14, success, success, modes, rates, set_mode, set_rate, get_proc, set_attribute,
@@ -260,9 +267,8 @@ static void context_reset(void)
     const char *gpu = get_string ? (const char *)get_string(0x1F01) : NULL; /* GL_RENDERER */
     fprintf(stderr, "FZ: graphics context %d; GL=%s; GPU=%s\n",
             (int)hardware.context_type, version ? version : "unknown", gpu ? gpu : "unknown");
-    if (!legacy_graphics) return;
-
     ext_framebuffer = false;
+    if (!legacy_graphics) return;
     if (hardware.context_type == RETRO_HW_CONTEXT_OPENGL) {
         const char *extensions = get_string ? (const char *)get_string(0x1F03) : NULL; /* GL_EXTENSIONS */
         int major = 0, minor = 0;
@@ -506,6 +512,19 @@ bool retro_load_game(const struct retro_game_info *game)
     region = header.Country_code && strchr("DFIPSUXY", header.Country_code) ?
              RETRO_REGION_PAL : RETRO_REGION_NTSC;
 
+    enum retro_pixel_format format = RETRO_PIXEL_FORMAT_XRGB8888;
+    if (!environment(RETRO_ENVIRONMENT_SET_PIXEL_FORMAT, &format)) {
+        fprintf(stderr, "FZ: frontend rejected XRGB8888\n");
+        goto failed;
+    }
+    /* Standalone FZ plugins cache GL state across VI boundaries. Ask the
+       frontend for a separate shared context so its menu/shaders do not
+       invalidate that cache. Not all frontend/context drivers support it. */
+    bool shared = environment(RETRO_ENVIRONMENT_SET_HW_SHARED_CONTEXT, NULL);
+    fprintf(stderr, "FZ: shared context request %s\n", shared ? "accepted" : "unsupported");
+    video_trace = getenv("FZ_VIDEO_TRACE") != NULL;
+    trace_vi = trace_swaps = 0;
+
     if (!select_graphics(selected)) {
         fprintf(stderr, "FZ: no compatible graphics context for %s\n", renderers[selected].name);
         goto failed;
@@ -543,6 +562,40 @@ failed:
     return false;
 }
 
+/* Optional diagnostic: inspect the frontend target just before presenting.
+   Never read pixels in normal gameplay; this is intentionally synchronous. */
+static void trace_video(void)
+{
+    ++trace_vi;
+    if (trace_vi != 1 && trace_vi != 60 && trace_vi != 180 &&
+        trace_vi != 300 && trace_vi != 600) return;
+    if (!ready) return;
+    void (*bind)(unsigned, unsigned) = (void (*)(unsigned, unsigned))resolve_framebuffer("glBindFramebuffer");
+    void (*get)(unsigned, int *) = (void (*)(unsigned, int *))hardware.get_proc_address("glGetIntegerv");
+    unsigned (*check)(unsigned) = (unsigned (*)(unsigned))resolve_framebuffer("glCheckFramebufferStatus");
+    void (*read)(int,int,int,int,unsigned,unsigned,void *) =
+        (void (*)(int,int,int,int,unsigned,unsigned,void *))hardware.get_proc_address("glReadPixels");
+    unsigned (*error)(void) = (unsigned (*)(void))hardware.get_proc_address("glGetError");
+    if (!bind || !get || !check || !read || !error) return;
+    unsigned target = legacy_graphics ? 0x8D40 : 0x8CA8;
+    unsigned query = legacy_graphics ? 0x8CA6 : 0x8CAA;
+    int old = 0, viewport[4] = {0};
+    get(query, &old);
+    get(0x0BA2, viewport);
+    unsigned fbo = framebuffer();
+    unsigned previous_error = error();
+    bind(target, fbo);
+    unsigned status = check(target);
+    unsigned char pixel[4] = {0};
+    if (status == 0x8CD5) read(WIDTH / 2, HEIGHT / 2, 1, 1, 0x1908, 0x1401, pixel);
+    unsigned read_error = error();
+    bind(target, (unsigned)old);
+    fprintf(stderr, "FZ VIDEO: VI=%u swaps=%u present=%d FBO=%u previous=%d status=0x%x viewport=%d,%d,%d,%d RGB=%u,%u,%u GLerr=0x%x readerr=0x%x\n",
+            trace_vi, trace_swaps, presented, fbo, old, status,
+            viewport[0], viewport[1], viewport[2], viewport[3],
+            pixel[0], pixel[1], pixel[2], previous_error, read_error);
+}
+
 void retro_run(void)
 {
     presented = false;
@@ -564,6 +617,7 @@ void retro_run(void)
     } else if (presented) {
         frames_to_skip = frameskip;
     }
+    if (video_trace) trace_video();
     if (video) video(presented ? RETRO_HW_FRAME_BUFFER_VALID : NULL, WIDTH, HEIGHT, 0);
 }
 
