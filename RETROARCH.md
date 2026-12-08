@@ -44,6 +44,7 @@ la prueba. El registro de FZ identifica el módulo que cargó.
   cuadros de presentación repetidos tras cada cuadro nuevo. Se puede cambiar
   durante el juego y requiere que RetroArch admita cuadros duplicados. El
   núcleo sigue ejecutando cada interrupción de vídeo con audio y entrada.
+- **GLES2N64 / Glide64mk2 native frameskip (restart content)** ofrece **0**, **1** o **2**. El valor 0 fuerza el salto nativo desactivado incluso si un perfil anterior lo activaba; 1 y 2 solicitan el salto manual original de FZ. No es equivalente al salto de presentación. Reinicia el contenido. Los efectos visuales y el ahorro real requieren pruebas con juegos.
 - **Rice display-list frameskip (restart content)** ofrece **disabled**
   (predeterminado) y **enabled**. Con Rice activo, omite una de cada dos
   listas de dibujo. Cierra y vuelve a abrir el juego para aplicar el cambio.
@@ -64,3 +65,7 @@ ldd ./mupen64plus_fz_libretro.so ./libmupen64plus-fz.so.2 ./fz-*.so
 La prueba automatizada usa una ROM de diagnóstico y Mesa por software.
 Killer Instinct Gold, ARM64 y la comprobación en una GPU Intel física
 requieren el equipo de destino.
+
+## Rama de auditoría
+
+Si se pierde el contexto gráfico durante la ejecución, recarga el contenido. Esta rama registra el problema y descarta los punteros GL antiguos, pero aún no restaura automáticamente el estado gráfico. No se ha validado esta rama en hardware real.
