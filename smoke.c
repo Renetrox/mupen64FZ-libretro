@@ -36,6 +36,11 @@ static bool environment(unsigned command, void *data)
             return true;
         case RETRO_ENVIRONMENT_SET_VARIABLES:
             return true;
+        case RETRO_ENVIRONMENT_SET_PIXEL_FORMAT:
+            return *(const enum retro_pixel_format *)data == RETRO_PIXEL_FORMAT_XRGB8888;
+        case RETRO_ENVIRONMENT_SET_HW_SHARED_CONTEXT:
+            /* This harness has only one context; exercise the unsupported fallback. */
+            return false;
         case RETRO_ENVIRONMENT_GET_CAN_DUPE:
             *(bool *)data = true;
             return true;
