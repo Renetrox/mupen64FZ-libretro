@@ -63,10 +63,21 @@ static const struct {
 static const struct retro_variable options[] = {
     {"fz_renderer", "Renderer (restart content); GLES2N64|Rice|Glide64mk2|GLideN64"},
     {"fz_rice_skip_frame", "Rice display-list frameskip (restart content); disabled|enabled"},
+    {"fz_native_frameskip", "GLES2N64 / Glide64mk2 native frameskip (restart content); 0|1|2"},
     {"fz_pak", "Controller Pak (restart); memory|rumble|none"},
     {"fz_frameskip", "Presentation frameskip; 0|1|2"},
     {NULL, NULL},
 };
+
+static int native_frameskip(void)
+{
+    struct retro_variable option = {"fz_native_frameskip", NULL};
+    if (environment(RETRO_ENVIRONMENT_GET_VARIABLE, &option) && option.value) {
+        if (!strcmp(option.value, "1")) return 1;
+        if (!strcmp(option.value, "2")) return 2;
+    }
+    return 0;
+}
 
 static void update_frameskip(void)
 {
@@ -267,7 +278,15 @@ static void context_reset(void)
     get_integer = (void (*)(unsigned, int *))hardware.get_proc_address("glGetIntegerv");
     ready = bind_framebuffer && get_integer;
 }
-static void context_destroy(void) { stop(); ready = false; }
+static void context_destroy(void)
+{
+    if (running && !finished)
+        fprintf(stderr, "FZ: graphics context destroyed during emulation; reload content to resume\n");
+    stop();
+    ready = false;
+    bind_framebuffer = NULL;
+    get_integer = NULL;
+}
 
 static bool request_context(enum retro_hw_context_type type)
 {
@@ -289,7 +308,7 @@ static bool select_graphics(size_t selected)
     }
 
     unsigned preferred = RETRO_HW_CONTEXT_NONE;
-#if defined(__aarch64__)
+#if defined(__aarch64__) || defined(__arm__)
     bool gles_first = true;
 #else
     bool gles_first = false;
@@ -326,6 +345,8 @@ static void *sidecar(const char *file, int flags)
     return handle;
 }
 
+static bool config(const char *section, const char *key, m64p_type type, const void *value);
+
 static bool attach(struct plugin *plugin)
 {
     /* GLideN64 stores API pointers under the same names as the core exports. */
@@ -344,11 +365,27 @@ static bool attach(struct plugin *plugin)
         if (!set_input) return false;
         set_input(&input);
     }
+    /* Glide64mk2 reads its native settings during InitiateGFX, called by CoreAttachPlugin. */
+    if (plugin->type == M64PLUGIN_GFX && strstr(plugin->file, "fz-glide64mk2-")) {
+        const int automatic = 0, skip = native_frameskip();
+        if (!config("Video-Glide64mk2", "autoframeskip", M64TYPE_BOOL, &automatic) ||
+            !config("Video-Glide64mk2", "maxframeskip", M64TYPE_INT, &skip))
+            return false;
+    }
     if (!ok(CoreAttachPlugin(plugin->type, handle))) {
         CoreDetachPlugin(plugin->type);
         return false;
     }
     plugin->attached = true;
+    /* GLN64 reads its global and ROM profiles in InitiateGFX. Override only the skip count. */
+    if (plugin->type == M64PLUGIN_GFX && strstr(plugin->file, "fz-gles2n64-")) {
+        void (*set_skip)(bool, int) = dlsym(handle, "SetFrameSkipping");
+        if (!set_skip) {
+            fprintf(stderr, "FZ: GLES2N64 native frameskip API is missing\n");
+            return false;
+        }
+        set_skip(false, native_frameskip());
+    }
     return true;
 }
 static bool config(const char *section, const char *key, m64p_type type, const void *value)
