@@ -250,13 +250,20 @@ static retro_proc_address_t resolve_framebuffer(const char *name)
 static void context_reset(void)
 {
     ready = hardware.get_proc_address && hardware.get_current_framebuffer;
-    if (!ready || !legacy_graphics) return;
+    if (!ready) {
+        fprintf(stderr, "FZ: frontend did not supply graphics callbacks\n");
+        return;
+    }
+    const unsigned char *(*get_string)(unsigned) =
+        (const unsigned char *(*)(unsigned))hardware.get_proc_address("glGetString");
+    const char *version = get_string ? (const char *)get_string(0x1F02) : NULL; /* GL_VERSION */
+    const char *gpu = get_string ? (const char *)get_string(0x1F01) : NULL; /* GL_RENDERER */
+    fprintf(stderr, "FZ: graphics context %d; GL=%s; GPU=%s\n",
+            (int)hardware.context_type, version ? version : "unknown", gpu ? gpu : "unknown");
+    if (!legacy_graphics) return;
 
     ext_framebuffer = false;
     if (hardware.context_type == RETRO_HW_CONTEXT_OPENGL) {
-        const unsigned char *(*get_string)(unsigned) =
-            (const unsigned char *(*)(unsigned))hardware.get_proc_address("glGetString");
-        const char *version = get_string ? (const char *)get_string(0x1F02) : NULL; /* GL_VERSION */
         const char *extensions = get_string ? (const char *)get_string(0x1F03) : NULL; /* GL_EXTENSIONS */
         int major = 0, minor = 0;
         if (!version || sscanf(version, "%d.%d", &major, &minor) != 2 ||
@@ -277,6 +284,7 @@ static void context_reset(void)
     bind_framebuffer = (void (*)(unsigned, unsigned))resolve_framebuffer("glBindFramebuffer");
     get_integer = (void (*)(unsigned, int *))hardware.get_proc_address("glGetIntegerv");
     ready = bind_framebuffer && get_integer;
+    if (!ready) fprintf(stderr, "FZ: required framebuffer functions are unavailable\n");
 }
 static void context_destroy(void)
 {
