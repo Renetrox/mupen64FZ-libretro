@@ -71,9 +71,9 @@ que conserva su licencia.
 
 ## Compilación y alcance
 
-Desde `app/`, ejecutar `fz-libretro/build.sh`. La biblioteca de Libretro
-y sus dependencias se generan juntas en `fz-libretro/build/`. Mantenerlas
-en la misma carpeta. La prueba `fz-libretro/smoke.sh` usa EGL/Mesa y un
+Desde `app/`, ejecutar `fz-libretro/mupen64FZ-libretro/build.sh`. La biblioteca de Libretro
+y sus dependencias se generan juntas en `fz-libretro/mupen64FZ-libretro/build/`. Mantenerlas
+en la misma carpeta. La prueba `fz-libretro/mupen64FZ-libretro/smoke.sh` usa EGL/Mesa y un
 cartucho de prueba creado dentro del proyecto.
 
 El puente usa RSP HLE con los cuatro renderizadores de la tabla. El selector de perfiles
@@ -207,3 +207,67 @@ color con el salto nativo desactivado y 10 con él activado. GLES2N64 y
 Glide64mk2 mostraron 23 en cada carga. La comprobación de Make para
 aarch64 seleccionó GLES y la ruta sin ensamblador de Rice. La prueba
 en hardware ARM64 queda pendiente. `rebuild_check` aprobó el visor.
+
+## Auditoría de texturas I16 con Killer Instinct Gold
+
+FZ recibía un tamaño de tile `2` (16 bits) y un formato `4` (I). Las
+tablas `textureFormatIA` y `textureFormatRGBA` devolvían `FORMAT_NONE`.
+Tanto la carga desde TMEM como la de fondos desde RDRAM registraban el
+aviso y seguían con parámetros de subida OpenGL fijados a cero en lugar de valores
+válidos. El registro anterior de RetroArch con OpenGL 2.1 contiene 340
+avisos de esa combinación.
+
+- El manual del RDP enumera I4 e I8 como formatos de intensidad. Para el
+  caso I16 sin TLUT, el muestreo de Angrylion Plus produce RGBA
+  `(byte alto, byte bajo, byte alto, byte bajo)`. La versión antigua
+  anotada de Angrylion usaba el bit 0 para el alfa. Esta corrección sigue
+  la implementación actual, que coincide con el conversor RGBA8888 de
+  GLideN64 incluido en FZ.
+  [Manual RDP](https://jrra.zone/n64/doc/pro-man/pro13/13-04.htm) ·
+  [Angrylion Plus, fetch_texel](https://github.com/ata4/angrylion-rdp-plus/blob/master/src/core/n64video/rdp/tmem.c#L367) ·
+  [Angrylion anotado](https://emudev.org/2021/09/21/Angrylion_RDP_Comments#texture-fetching)
+- GLES2N64 de ReARMed (`5007d9f0`, `gles2n64/src/Textures.c`) usa
+  `GetNone` para I16 en sus cuatro tablas de TLUT. Rice
+  (`ConvertImage.cpp`) dirige I16 a `ConvertIA16`, que replica el
+  byte alto en los tres canales de color. GLideN64 (`Textures.cpp`)
+  distingue I16 directo de la ruta de paleta y también ofrece salida
+  compacta RGBA4444 para su modalidad de menor precisión.
+- Las fichas de Rice activan `ForceScreenClear` para CRC estadounidenses
+  `4CCA08F9-27434636` y `BAE28F9E-7007278B`. Su ficha PAL
+  `3E269B97-040047F8`, usada en esta prueba, no añade opciones.
+  Glide64mk2 fija filtrado y desactiva niebla y borrado de búfer.
+  Los perfiles distribuidos de GLES2N64 y GLideN64 no contienen una
+  entrada para el título o esos CRC. El problema se resuelve por formato
+  de tile.
+- El parche instala el conversor en ambas tablas y comparte la resolución
+  previa al acceso a la caché entre las cargas normales y de fondo. TMEM
+  conserva la selección de texel de las filas impares. El fondo
+  usa las filas reordenadas por `UnswapCopy`. La subida usa RGBA8 mediante
+  `GL_RGBA` y `GL_UNSIGNED_BYTE`, disponibles en OpenGL 2.1 y GLES 2.0.
+  Se conservan CRC rápido, búsqueda por hash y las rutas de conversión
+  existentes. Cuando la combinación carece de conversor, incluido I16
+  con TLUT, se registra el estado de la paleta y se enlaza la textura
+  vacía existente sin reservar una entrada ni intentar la subida.
+
+### Prueba de regresión en el equipo de destino
+
+En RetroArch con Intel GM45, seleccionar el controlador `gl`, el núcleo
+FZ recompilado y el renderizador GLES2N64. Con la misma revisión de la
+ROM, capturar un registro detallado desde el arranque hasta completar
+un combate. Revisar la introducción, la selección de luchador, las
+transparencias y los fondos durante el combate. Comparar las mismas
+escenas con GLideN64 y comprobar si aparece `size=2 format=4` con
+`LUT=0` o con paleta activa. Repetir la secuencia en ARM64 con GLES.
+
+En el host x86-64, `build.sh` y `smoke.sh` terminaron correctamente.
+`rebuild_check` aprobó la compilación y la captura de la aplicación.
+Con Mesa llvmpipe, la ROM PAL produjo imagen en dos arranques de 1.000
+cuadros bajo OpenGL 2.1 y en otros dos bajo GLES 2.0 sin avisos I16.
+Estas ejecuciones usaron el frontend de diagnóstico por EGL. Una prueba
+del conversor con bytes conocidos verificó los cuatro canales y la
+selección de texel en filas impares. La comparación visual en RetroArch sobre GM45 y en hardware ARM64 queda
+pendiente.
+La traza local con pulsaciones de mando no alcanzó una carga I16 durante
+el tramo observado. La ausencia del aviso en ese tramo verifica el
+arranque y la salida de vídeo. La escena que produjo los avisos del
+registro original sigue siendo el caso de regresión en GM45.

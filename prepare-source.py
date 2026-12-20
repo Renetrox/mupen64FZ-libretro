@@ -1,6 +1,7 @@
 """Add the frontend's VI boundary and synchronous native save entry point."""
 from pathlib import Path
 import re
+import subprocess
 import sys
 
 root = Path(sys.argv[1])
@@ -93,6 +94,13 @@ adapt(rice, 'ifeq ("$(CPU)","NONE")',
       'ifneq ("$(filter aarch64,$(HOST_CPU))","")\n'
       '  CPU := AARCH\n  ARCH_DETECTED := 64BITS\n  PIC ?= 1\n  NO_ASM := 1\nendif\n'
       'ifeq ("$(CPU)","NONE")')
+
+# Apply the texture loader changes to the pinned FZ checkout.
+texture_patch = Path(__file__).resolve().with_name("gles2n64-texture-formats.patch")
+apply_patch = ["git", "-C", str(root), "apply"]
+if subprocess.run([*apply_patch, "--reverse", "--check", str(texture_patch)],
+                  capture_output=True).returncode != 0:
+    subprocess.run([*apply_patch, str(texture_patch)], check=True)
 
 # Return to the frontend's framebuffer after rendering into plugin textures.
 for base, startup, graphics_file, assignment, include in (
@@ -223,10 +231,12 @@ adapt(combiner, '#define GLSL_VERSION "100"',
 #define SHADER_PRECISION ""
 #define FRAGMENT_PRECISION "precision lowp float;\\n"
 #endif''')
-adapt(combiner, '"precision lowp float;             \\n"', 'FRAGMENT_PRECISION')
+adapt(combiner,
+      'SHADER_HEADER\n"precision lowp float;             \\n"',
+      'SHADER_HEADER\nFRAGMENT_PRECISION')
 path = root / combiner
 source = path.read_text()
-start = source.index('#define SHADER_HEADER')
+start = re.search(r'^#define SHADER_(?:VERSION|HEADER) ', source, re.MULTILINE).start()
 end = source.index('#define SHADER_VARYING', start)
 header = ('#define SHADER_VERSION "#version " GLSL_VERSION "\\n"\n'
           '#define SHADER_HEADER SHADER_VERSION SHADER_PRECISION\n\n')
@@ -281,3 +291,37 @@ adapt(combiner,
       '  glShaderSource(fragment_depth_shader_object, 1, (const GLchar**)&fragment_shader, NULL);',
       '''  const char *depth_parts[] = {SHADER_VERSION, depth_extension, fragment_shader + strlen(SHADER_VERSION)};
   glShaderSource(fragment_depth_shader_object, 3, depth_parts, NULL);''')
+
+# Apply profile values between the base GLES2N64 config and the per-ROM database.
+adapt(f"{gln}/gles2N64.cpp", "    Config_LoadConfig();",
+      "    Config_LoadConfig();\n    if (fz_profile_options) fz_profile_options(fz_set_profile_option);")
+adapt(f"{gln}/gles2N64.cpp", '#include "Config.h"',
+      """#include "Config.h"
+
+static void (*fz_profile_options)(void (*)(const char *, int));
+extern "C" EXPORT void fz_set_profile_options(void (*callback)(void (*)(const char *, int)))
+{
+    fz_profile_options = callback;
+}
+
+static void fz_set_profile_option(const char *key, int value)
+{
+    Config_SetIntOption(key, value);
+}""")
+adapt(f"{gln}/Config.h", "void Config_LoadConfig();",
+      "void Config_LoadConfig();\nvoid Config_SetIntOption(const char *, int);")
+adapt(f"{gln}/Config.cpp", "void Config_SetOption(char* line, char* val)",
+      """void Config_SetIntOption(const char *key, int value)
+{
+    for (int i = 0; i < configOptionsSize; ++i) {
+        Option *option = &configOptions[i];
+        if (option->data && strcmp(key, option->name) == 0) {
+            *option->data = value;
+            return;
+        }
+    }
+}
+
+void Config_SetOption(char* line, char* val)""")
+adapt(f"{gln}/video_api_export.ver", "    fz_load_framebuffer_functions;",
+      "    fz_load_framebuffer_functions;\n    fz_set_profile_options;")

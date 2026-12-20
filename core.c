@@ -6,6 +6,7 @@
 #include "m64p_config.h"
 #include "m64p_frontend.h"
 #include "m64p_plugin.h"
+#include "profiles.h"
 #include <dlfcn.h>
 #include <limits.h>
 #include <stdio.h>
@@ -16,8 +17,7 @@
 #include <unistd.h>
 #include <ucontext.h>
 
-#define WIDTH 640
-#define HEIGHT 480
+#include "video-settings.h"
 #define STACK_SIZE (8 * 1024 * 1024)
 #define STATE_SIZE (18 * 1024 * 1024)
 
@@ -37,7 +37,13 @@ static unsigned region;
 static bool legacy_graphics;
 static void (*bind_framebuffer)(unsigned, unsigned);
 static void (*get_integer)(unsigned, int *);
-enum { GL_FRAMEBUFFER_TARGET = 0x8D40, GL_FRAMEBUFFER_BINDING_QUERY = 0x8CA6 };
+enum {
+    GL_FRAMEBUFFER_TARGET = 0x8D40,
+    GL_DRAW_FRAMEBUFFER_TARGET = 0x8CA9,
+    GL_READ_FRAMEBUFFER_TARGET = 0x8CA8,
+    GL_DRAW_FRAMEBUFFER_BINDING_QUERY = 0x8CA6,
+    GL_READ_FRAMEBUFFER_BINDING_QUERY = 0x8CAA,
+};
 static unsigned frameskip, frames_to_skip;
 static bool loading_state, state_loaded, at_vi;
 static char directory[PATH_MAX];
@@ -60,23 +66,15 @@ static const struct {
     {"Glide64mk2", "fz-glide64mk2-gl.so", "fz-glide64mk2-gles.so"},
     {"GLideN64", "fz-gliden64.so", NULL},
 };
-static const struct retro_variable options[] = {
-    {"fz_renderer", "Renderer (restart content); GLES2N64|Rice|Glide64mk2|GLideN64"},
-    {"fz_rice_skip_frame", "Rice display-list frameskip (restart content); disabled|enabled"},
-    {"fz_pak", "Controller Pak (restart); memory|rumble|none"},
-    {"fz_frameskip", "Presentation frameskip; 0|1|2"},
-    {NULL, NULL},
-};
-
 static void update_frameskip(void)
 {
-    struct retro_variable option = {"fz_frameskip", NULL};
     bool can_dupe = false;
-    frameskip = frames_to_skip = 0;
-    if (environment(RETRO_ENVIRONMENT_GET_CAN_DUPE, &can_dupe) && can_dupe &&
-        environment(RETRO_ENVIRONMENT_GET_VARIABLE, &option) && option.value) {
-        if (!strcmp(option.value, "1")) frameskip = 1;
-        if (!strcmp(option.value, "2")) frameskip = 2;
+    frames_to_skip = 0;
+    frameskip = DEFAULT_SKIP;
+    if (environment(RETRO_ENVIRONMENT_GET_CAN_DUPE, &can_dupe) && can_dupe)
+    {
+        unsigned requested = (unsigned)atoi(fz_option_value(FZ_FRAMESKIP));
+        if (requested <= MAX_SKIP) frameskip = requested;
     }
 }
 
@@ -104,7 +102,7 @@ static m64p_error modes(m64p_2d_size *out, int *count)
 static m64p_error rates(m64p_2d_size mode, int *out, int *count)
 {
     (void)mode;
-    if (*count > 0) out[0] = region == RETRO_REGION_PAL ? 50 : 60;
+    if (*count > 0) out[0] = region == RETRO_REGION_PAL ? PAL_HZ : NTSC_HZ;
     *count = *count > 0 ? 1 : 0;
     return M64ERR_SUCCESS;
 }
@@ -118,7 +116,7 @@ static m64p_error set_mode(int w, int h, int bits, int mode, int flags)
 {
     (void)bits; (void)mode; (void)flags;
     m64p_error result = resize(w, h);
-    if (result != M64ERR_SUCCESS || !legacy_graphics) return result;
+    if (result != M64ERR_SUCCESS) return result;
     if (hardware.context_type == RETRO_HW_CONTEXT_OPENGL) {
         bool (*load_fbo)(retro_proc_address_t (*)(const char *)) =
             dlsym(plugins[0].handle, "fz_load_framebuffer_functions");
@@ -176,15 +174,21 @@ static size_t submit_audio(const int16_t *samples, size_t frames)
 }
 static void yield_to_frontend(void)
 {
-    int active_target = 0;
-    bool screen_target = false;
-    if (legacy_graphics) {
-        get_integer(GL_FRAMEBUFFER_BINDING_QUERY, &active_target);
-        screen_target = (unsigned)active_target == framebuffer();
-    }
+    const bool separate_bindings = hardware.context_type == RETRO_HW_CONTEXT_OPENGL_CORE;
+    const unsigned previous_screen = framebuffer();
+    int draw_target = 0, read_target = 0;
+    get_integer(GL_DRAW_FRAMEBUFFER_BINDING_QUERY, &draw_target);
+    if (separate_bindings) get_integer(GL_READ_FRAMEBUFFER_BINDING_QUERY, &read_target);
+
     swapcontext(&native_context, &frontend_context);
-    if (legacy_graphics)
-        bind_framebuffer(GL_FRAMEBUFFER_TARGET, screen_target ? framebuffer() : (unsigned)active_target);
+
+    /* The frontend may bind its own target or rotate the presentation FBO. */
+    const unsigned screen = framebuffer();
+    bind_framebuffer(separate_bindings ? GL_DRAW_FRAMEBUFFER_TARGET : GL_FRAMEBUFFER_TARGET,
+                     (unsigned)draw_target == previous_screen ? screen : (unsigned)draw_target);
+    if (separate_bindings)
+        bind_framebuffer(GL_READ_FRAMEBUFFER_TARGET,
+                         (unsigned)read_target == previous_screen ? screen : (unsigned)read_target);
 }
 
 static void yield_vi(void)
@@ -239,7 +243,7 @@ static retro_proc_address_t resolve_framebuffer(const char *name)
 static void context_reset(void)
 {
     ready = hardware.get_proc_address && hardware.get_current_framebuffer;
-    if (!ready || !legacy_graphics) return;
+    if (!ready) return;
 
     ext_framebuffer = false;
     if (hardware.context_type == RETRO_HW_CONTEXT_OPENGL) {
@@ -278,7 +282,10 @@ static bool request_context(enum retro_hw_context_type type)
         .version_major = type == RETRO_HW_CONTEXT_OPENGL_CORE ? 3 : 2,
         .version_minor = type == RETRO_HW_CONTEXT_OPENGL_CORE ? 3 : type == RETRO_HW_CONTEXT_OPENGL,
     };
-    return environment(RETRO_ENVIRONMENT_SET_HW_RENDER, &hardware);
+    if (!environment(RETRO_ENVIRONMENT_SET_HW_RENDER, &hardware)) return false;
+    /* The plugins cache GL state across frames. Keep frontend drawing state separate. */
+    environment(RETRO_ENVIRONMENT_SET_HW_SHARED_CONTEXT, NULL);
+    return true;
 }
 
 static bool select_graphics(size_t selected)
@@ -326,7 +333,34 @@ static void *sidecar(const char *file, int flags)
     return handle;
 }
 
-static bool attach(struct plugin *plugin)
+static bool config(const char *section, const char *key, m64p_type type, const void *value)
+{
+    m64p_handle handle;
+    return ok(ConfigOpenSection(section, &handle)) &&
+           ok(ConfigSetParameter(handle, key, type, value));
+}
+
+static bool configure_graphics(void *handle, const char *renderer)
+{
+    const int w = WIDTH, h = HEIGHT, enabled = 1, disabled = 0;
+    if (!config("Video-General", "ScreenWidth", M64TYPE_INT, &w) ||
+        !config("Video-General", "ScreenHeight", M64TYPE_INT, &h))
+        return false;
+    if (!legacy_graphics &&
+        (!config("Video-GLideN64", "ThreadedVideo", M64TYPE_BOOL, &disabled) ||
+         !config("Video-GLideN64", "EnableCustomSettings", M64TYPE_BOOL, &enabled)))
+        return false;
+    if (!fz_profile_configure(renderer, config)) return false;
+    if (!strcmp(renderer, "GLES2N64")) {
+        void (*set_options)(void (*)(void (*)(const char *, int))) =
+            dlsym(handle, "fz_set_profile_options");
+        if (!set_options) return false;
+        set_options(fz_profile_gln_options);
+    }
+    return true;
+}
+
+static bool attach(struct plugin *plugin, const char *renderer)
 {
     /* GLideN64 stores API pointers under the same names as the core exports. */
     int flags = plugin->type == M64PLUGIN_GFX ? RTLD_DEEPBIND : 0;
@@ -334,6 +368,7 @@ static bool attach(struct plugin *plugin)
     if (!handle) return false;
     ptr_PluginStartup startup = (ptr_PluginStartup)dlsym(handle, "PluginStartup");
     if (startup && !(plugin->started = ok(startup(native_library, NULL, log_native)))) return false;
+    if (plugin->type == M64PLUGIN_GFX && !configure_graphics(handle, renderer)) return false;
     if (plugin->type == M64PLUGIN_AUDIO) {
         void (*set_audio)(retro_audio_sample_batch_t) = dlsym(handle, "fz_set_audio");
         if (!set_audio) return false;
@@ -351,18 +386,12 @@ static bool attach(struct plugin *plugin)
     plugin->attached = true;
     return true;
 }
-static bool config(const char *section, const char *key, m64p_type type, const void *value)
-{
-    m64p_handle handle;
-    return ok(ConfigOpenSection(section, &handle)) &&
-           ok(ConfigSetParameter(handle, key, type, value));
-}
 
 unsigned retro_api_version(void) { return RETRO_API_VERSION; }
 void retro_set_environment(retro_environment_t cb)
 {
     environment = cb;
-    cb(RETRO_ENVIRONMENT_SET_VARIABLES, (void *)options);
+    fz_profiles_register(cb);
 }
 void retro_set_video_refresh(retro_video_refresh_t cb) { video = cb; }
 void retro_set_audio_sample(retro_audio_sample_t cb) { single_sample = cb; }
@@ -380,8 +409,8 @@ void retro_get_system_info(struct retro_system_info *info)
 void retro_get_system_av_info(struct retro_system_av_info *info)
 {
     *info = (struct retro_system_av_info){
-        .geometry = {WIDTH, HEIGHT, WIDTH, HEIGHT, 4.0f / 3.0f},
-        .timing = {region == RETRO_REGION_PAL ? 50.0 : 60.0, 48000.0},
+        .geometry = {WIDTH, HEIGHT, WIDTH, HEIGHT, (float)WIDTH / HEIGHT},
+        .timing = {region == RETRO_REGION_PAL ? PAL_HZ : NTSC_HZ, SAMPLE_HZ},
     };
 }
 unsigned retro_get_region(void) { return region; }
@@ -435,18 +464,17 @@ bool retro_load_game(const struct retro_game_info *game)
     struct stat status;
     if (stat(config_dir, &status) != 0 || !S_ISDIR(status.st_mode)) return false;
 
-    struct retro_variable pak = {"fz_pak", NULL};
-    environment(RETRO_ENVIRONMENT_GET_VARIABLE, &pak);
+    fz_profiles_load(save);
+    const char *pak = fz_option_value(FZ_PAK);
     input.pak = PLUGIN_MEMPAK;
-    if (pak.value && !strcmp(pak.value, "rumble")) input.pak = PLUGIN_RUMBLE_PAK;
-    if (pak.value && !strcmp(pak.value, "none")) input.pak = PLUGIN_NONE;
+    if (!strcmp(pak, "rumble")) input.pak = PLUGIN_RUMBLE_PAK;
+    if (!strcmp(pak, "none")) input.pak = PLUGIN_NONE;
     update_frameskip();
 
-    struct retro_variable renderer = {"fz_renderer", NULL};
-    environment(RETRO_ENVIRONMENT_GET_VARIABLE, &renderer);
+    const char *renderer = fz_option_value(FZ_RENDERER);
     size_t selected = 0;
-    for (size_t i = 0; renderer.value && i < sizeof(renderers) / sizeof(renderers[0]); ++i)
-        if (!strcmp(renderer.value, renderers[i].name)) selected = i;
+    for (size_t i = 0; i < sizeof(renderers) / sizeof(renderers[0]); ++i)
+        if (!strcmp(renderer, renderers[i].name)) selected = i;
     legacy_graphics = renderers[selected].gles != NULL;
 
     native_library = sidecar("libmupen64plus-fz.so.2", 0);
@@ -468,22 +496,7 @@ bool retro_load_game(const struct retro_game_info *game)
     fprintf(stderr, "FZ: renderer %s (%s)\n", renderers[selected].name, plugins[0].file);
     if (!ok(CoreOverrideVidExt(&video_extension))) goto failed;
     for (size_t i = 0; i < sizeof(plugins) / sizeof(plugins[0]); ++i)
-        if (!attach(&plugins[i])) goto failed;
-
-    const int w = WIDTH, h = HEIGHT, enabled = 1, disabled = 0;
-    if (!config("Video-General", "ScreenWidth", M64TYPE_INT, &w) ||
-        !config("Video-General", "ScreenHeight", M64TYPE_INT, &h))
-        goto failed;
-    if (!legacy_graphics &&
-        (!config("Video-GLideN64", "ThreadedVideo", M64TYPE_BOOL, &disabled) ||
-         !config("Video-GLideN64", "EnableCustomSettings", M64TYPE_BOOL, &enabled)))
-        goto failed;
-    if (!strcmp(renderers[selected].name, "Rice")) {
-        struct retro_variable skip = {"fz_rice_skip_frame", NULL};
-        environment(RETRO_ENVIRONMENT_GET_VARIABLE, &skip);
-        const int skip_lists = skip.value && !strcmp(skip.value, "enabled");
-        if (!config("Video-Rice", "SkipFrame", M64TYPE_BOOL, &skip_lists)) goto failed;
-    }
+        if (!attach(&plugins[i], renderer)) goto failed;
 
     stack = malloc(STACK_SIZE);
     if (!stack || getcontext(&native_context) != 0) goto failed;
@@ -501,9 +514,7 @@ failed:
 void retro_run(void)
 {
     presented = false;
-    bool changed = false;
-    if (environment(RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE, &changed) && changed)
-        update_frameskip();
+    if (opened && fz_profiles_update()) update_frameskip();
     if (opened && ready && !finished) {
         if (poll_input) poll_input();
         bool first_frame = !running;

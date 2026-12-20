@@ -6,6 +6,7 @@
 #define GL_GLEXT_PROTOTYPES
 #include <GL/gl.h>
 #include <assert.h>
+#include <dlfcn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -15,12 +16,18 @@ static unsigned runs, pictures, red_pictures;
 static size_t audio_frames;
 static const char *save;
 static const char *frameskip = "0";
-static const char *renderer;
+static const char *renderer, *audit_profile;
+static bool legacy_context(void) { return renderer && strcmp(renderer, "GLideN64"); }
 static bool gles, rice_skip;
-static unsigned context_requests;
+static unsigned context_requests, shared_context_requests;
 static bool ext_framebuffer_requested;
 static unsigned colored_pictures;
 static GLuint target, color, depth;
+
+/* Load the reference independently, without changing FZ's plugin selection. */
+static void *reference;
+static enum retro_pixel_format pixel_format = RETRO_PIXEL_FORMAT_0RGB1555;
+#define CORE_CALL(name) (reference ? (__typeof__(&name))dlsym(reference, #name) : &name)
 
 static uintptr_t framebuffer(void) { return target; }
 static retro_proc_address_t proc(const char *name)
@@ -31,6 +38,12 @@ static retro_proc_address_t proc(const char *name)
 static bool environment(unsigned command, void *data)
 {
     switch (command) {
+        case RETRO_ENVIRONMENT_SET_PIXEL_FORMAT:
+            pixel_format = *(enum retro_pixel_format *)data;
+            return true;
+        case RETRO_ENVIRONMENT_GET_SYSTEM_DIRECTORY:
+            if (!reference) return false;
+            /* fall through */
         case RETRO_ENVIRONMENT_GET_SAVE_DIRECTORY:
             *(const char **)data = save;
             return true;
@@ -41,21 +54,36 @@ static bool environment(unsigned command, void *data)
             return true;
         case RETRO_ENVIRONMENT_GET_VARIABLE: {
             struct retro_variable *option = data;
-            if (!strcmp(option->key, "fz_frameskip")) option->value = frameskip;
-            else if (!strcmp(option->key, "fz_renderer")) option->value = renderer ? renderer : "GLideN64";
+            if (reference) {
+                if (!strcmp(option->key, "parallel-n64-gfxplugin")) option->value = "angrylion";
+                else if (!strcmp(option->key, "parallel-n64-rspplugin")) option->value = "cxd4";
+                else if (!strncmp(option->key, "parallel-n64-", 13) &&
+                         strstr(option->key, "frameskip")) option->value = "disabled";
+                else return false;
+            }
+            else if (!strcmp(option->key, "fz_frameskip")) option->value = frameskip;
+            else if (audit_profile && getenv("FZ_AUDIT_FRAMEBUFFER") &&
+                     !strcmp(option->key, "fz_gln64_enablefbemulation")) option->value = "enabled";
+            else if (audit_profile && !strcmp(option->key, "fz_profile")) option->value = audit_profile;
+            else if (audit_profile && (!strcmp(option->key, "fz_glide_skip") ||
+                                       !strcmp(option->key, "fz_gln_skip"))) option->value = "0";
+            else if (!audit_profile && !strcmp(option->key, "fz_renderer")) option->value = renderer ? renderer : "GLideN64";
             else if (!strcmp(option->key, "fz_rice_skip_frame"))
                 option->value = rice_skip ? "enabled" : "disabled";
             else return false;
             return true;
         }
+        case RETRO_ENVIRONMENT_SET_HW_SHARED_CONTEXT:
+            ++shared_context_requests;
+            return true;
         case RETRO_ENVIRONMENT_SET_HW_RENDER: {
             ++context_requests;
-            enum retro_hw_context_type expected = !renderer ? RETRO_HW_CONTEXT_OPENGL_CORE :
+            enum retro_hw_context_type expected = !legacy_context() ? RETRO_HW_CONTEXT_OPENGL_CORE :
                 gles ? RETRO_HW_CONTEXT_OPENGLES2 : RETRO_HW_CONTEXT_OPENGL;
             if (((struct retro_hw_render_callback *)data)->context_type != expected) return false;
             hw = *(struct retro_hw_render_callback *)data;
-            assert(hw.version_major == (renderer ? 2 : 3));
-            assert(hw.version_minor == (!renderer ? 3 : !gles));
+            assert(hw.version_major == (legacy_context() ? 2 : 3));
+            assert(hw.version_minor == (!legacy_context() ? 3 : !gles));
             ((struct retro_hw_render_callback *)data)->get_proc_address = proc;
             ((struct retro_hw_render_callback *)data)->get_current_framebuffer = framebuffer;
             return true;
@@ -67,28 +95,83 @@ static bool environment(unsigned command, void *data)
 
 static void video(const void *data, unsigned w, unsigned h, size_t pitch)
 {
-    (void)pitch;
+    if (reference) {
+        ++runs;
+        if (!data || data == RETRO_HW_FRAME_BUFFER_VALID) return;
+        ++pictures;
+        if (runs % 100 != 0) return;
+        char path[64];
+        snprintf(path, sizeof(path), "vi-%06u.ppm", runs);
+        FILE *image = fopen(path, "wb");
+        assert(image && fprintf(image, "P6\n%u %u\n255\n", w, h) > 0);
+        for (unsigned y = 0; y < h; ++y) {
+            const unsigned char *row = (const unsigned char *)data + y * pitch;
+            for (unsigned x = 0; x < w; ++x) {
+                if (pixel_format == RETRO_PIXEL_FORMAT_XRGB8888) {
+                    uint32_t rgb;
+                    memcpy(&rgb, row + x * sizeof(rgb), sizeof(rgb));
+                    fputc((rgb >> 16) & 255, image);
+                    fputc((rgb >> 8) & 255, image);
+                    fputc(rgb & 255, image);
+                } else {
+                    uint16_t rgb;
+                    memcpy(&rgb, row + x * sizeof(rgb), sizeof(rgb));
+                    bool rgb565 = pixel_format == RETRO_PIXEL_FORMAT_RGB565;
+                    fputc(((rgb >> (rgb565 ? 11 : 10)) & 31) * 255 / 31, image);
+                    fputc(((rgb >> 5) & (rgb565 ? 63 : 31)) * 255 / (rgb565 ? 63 : 31), image);
+                    fputc((rgb & 31) * 255 / 31, image);
+                }
+            }
+        }
+        assert(!ferror(image) && fclose(image) == 0);
+        return;
+    }
     assert(w == 640 && h == 480);
     ++runs;
     if (data == RETRO_HW_FRAME_BUFFER_VALID) {
         unsigned char pixel[4] = {0};
-        GLint old_target;
-        GLenum binding = renderer ? GL_FRAMEBUFFER_BINDING : GL_READ_FRAMEBUFFER_BINDING;
-        GLenum framebuffer_type = renderer ? GL_FRAMEBUFFER : GL_READ_FRAMEBUFFER;
-        glGetIntegerv(binding, &old_target);
+        GLenum framebuffer_type = legacy_context() ? GL_FRAMEBUFFER : GL_READ_FRAMEBUFFER;
         glBindFramebuffer(framebuffer_type, target);
         ++pictures;
         glReadPixels(320, 240, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixel);
         if (pixel[0] || pixel[1] || pixel[2]) ++colored_pictures;
-        glBindFramebuffer(framebuffer_type, old_target);
         if (pixel[0] > 180 && pixel[1] < 50 && pixel[2] < 50) ++red_pictures;
     }
+    if (audit_profile && runs % 100 == 0 && pictures) {
+        static unsigned char pixels[480][640 * 3];
+        glBindFramebuffer(legacy_context() ? GL_FRAMEBUFFER : GL_READ_FRAMEBUFFER, target);
+        /* GLES 2 guarantees RGBA readback. Strip alpha when writing the PPM. */
+        for (int y = 0; y < 480; ++y) {
+            unsigned char row[640 * 4];
+            glReadPixels(0, 479 - y, 640, 1, GL_RGBA, GL_UNSIGNED_BYTE, row);
+            for (int x = 0; x < 640; ++x) memcpy(&pixels[y][x * 3], &row[x * 4], 3);
+        }
+        char path[64];
+        snprintf(path, sizeof(path), "vi-%06u.ppm", runs);
+        FILE *image = fopen(path, "wb");
+        assert(image && fprintf(image, "P6\n640 480\n255\n") > 0);
+        assert(fwrite(pixels, 1, sizeof(pixels), image) == sizeof(pixels));
+        assert(fclose(image) == 0);
+        printf("VI %u: %u new frames, %u with color at center\n", runs, pictures, colored_pictures);
+    }
+    /* The frontend leaves its own framebuffer bound before re-entering the core. */
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
 }
 static size_t audio(const int16_t *data, size_t frames)
 {
     (void)data;
     audio_frames += frames;
     return frames;
+}
+
+static void poll_input(void) {}
+static int16_t neutral_input(unsigned port, unsigned device, unsigned index, unsigned id)
+{
+    (void)port;
+    (void)device;
+    (void)index;
+    (void)id;
+    return 0;
 }
 
 static void word(unsigned char *rom, unsigned offset, uint32_t value)
@@ -135,7 +218,14 @@ static void make_cartridge(unsigned char *rom)
 
 int main(int argc, char **argv)
 {
-    assert(argc == 2 || argc == 5 || argc == 6);
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    assert(argc == 2 || argc == 5 || argc == 6 || argc == 7);
+    audit_profile = argc == 7 ? argv[6] : NULL;
+    const char *reference_path = audit_profile ? getenv("FZ_AUDIT_REFERENCE") : NULL;
+    if (reference_path) {
+        reference = dlopen(reference_path, RTLD_NOW | RTLD_LOCAL | RTLD_DEEPBIND);
+        if (!reference) { fprintf(stderr, "%s\n", dlerror()); return 1; }
+    }
     save = argv[1];
     renderer = argc >= 5 ? argv[2] : NULL;
     gles = renderer && !strcmp(argv[4], "gles");
@@ -153,7 +243,7 @@ int main(int argc, char **argv)
     const EGLint gles_context[] = {EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE};
     const EGLint compat_context[] = {EGL_CONTEXT_MAJOR_VERSION, 2, EGL_CONTEXT_MINOR_VERSION, 1, EGL_NONE};
     EGLContext context = eglCreateContext(display, config, EGL_NO_CONTEXT,
-                                           gles ? gles_context : renderer ? compat_context : format_context);
+                                           gles ? gles_context : legacy_context() ? compat_context : format_context);
     const EGLint dimensions[] = {EGL_WIDTH, 640, EGL_HEIGHT, 480, EGL_NONE};
     EGLSurface surface = eglCreatePbufferSurface(display, config, dimensions);
     assert(eglMakeCurrent(display, surface, surface, context));
@@ -170,21 +260,23 @@ int main(int argc, char **argv)
     glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, depth);
     assert(glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
 
-    retro_set_environment(environment);
-    retro_set_video_refresh(video);
-    retro_set_audio_sample_batch(audio);
-    retro_init();
-    const unsigned renderer_test_frames = argc == 6 ? (unsigned)strtoul(argv[5], NULL, 10) : 36;
+    CORE_CALL(retro_set_environment)(environment);
+    CORE_CALL(retro_set_video_refresh)(video);
+    CORE_CALL(retro_set_audio_sample_batch)(audio);
+    CORE_CALL(retro_set_input_poll)(poll_input);
+    CORE_CALL(retro_set_input_state)(neutral_input);
+    CORE_CALL(retro_init)();
+    const unsigned renderer_test_frames = argc >= 6 ? (unsigned)strtoul(argv[5], NULL, 10) : 36;
     assert(renderer_test_frames > 0);
     if (renderer) {
         const size_t capacity = 64 * 1024 * 1024;
         void *rom = malloc(capacity);
         FILE *file = fopen(argv[3], "rb");
         assert(rom && file);
-        struct retro_game_info game = {.data = rom, .size = fread(rom, 1, capacity, file)};
+        struct retro_game_info game = {.path = argv[3], .data = rom, .size = fread(rom, 1, capacity, file)};
         assert(game.size && fgetc(file) == EOF && !ferror(file) && fclose(file) == 0);
         unsigned rice_full_speed_pictures = 0;
-        for (unsigned attempt = 0; attempt < 2; ++attempt) {
+        for (unsigned attempt = 0; attempt < (audit_profile ? 1u : 2u); ++attempt) {
             rice_skip = attempt == 1 && !strcmp(renderer, "Rice");
             unsigned old_colored = colored_pictures;
             glBindFramebuffer(GL_FRAMEBUFFER, target);
@@ -193,29 +285,49 @@ int main(int argc, char **argv)
             glClearColor(0, 0, 0, 1);
             glClear(GL_COLOR_BUFFER_BIT);
             unsigned old_requests = context_requests;
-            assert(retro_load_game(&game));
+            unsigned old_shared_requests = shared_context_requests;
+            assert(CORE_CALL(retro_load_game)(&game));
+            if (reference) {
+                for (unsigned i = 0; i < renderer_test_frames; ++i) CORE_CALL(retro_run)();
+                CORE_CALL(retro_unload_game)();
+                break;
+            }
+            assert(shared_context_requests == old_shared_requests + 1);
+            if (!legacy_context()) assert(context_requests - old_requests == 1);
+            else {
 #if defined(__aarch64__)
             assert(context_requests - old_requests == (gles ? 1 : 2));
 #else
             assert(context_requests - old_requests == (gles ? 2 : 1));
 #endif
+            }
             ext_framebuffer_requested = false;
             hw.context_reset();
             const char *extension_override = getenv("MESA_EXTENSION_OVERRIDE");
             if (extension_override && strstr(extension_override, "-GL_ARB_framebuffer_object"))
                 assert(ext_framebuffer_requested);
-            for (unsigned i = 0; i < renderer_test_frames; ++i) retro_run();
-            size_t size = retro_serialize_size();
-            void *state = malloc(size);
-            assert(state && retro_serialize(state, size));
-            assert(retro_unserialize(state, size));
-            free(state);
-            retro_unload_game();
+            for (unsigned i = 0; i < renderer_test_frames; ++i) CORE_CALL(retro_run)();
+            if (!audit_profile) {
+                size_t size = retro_serialize_size();
+                void *state = malloc(size);
+                assert(state && retro_serialize(state, size));
+                assert(retro_unserialize(state, size));
+                free(state);
+            }
+            if (audit_profile) {
+                void *native = dlopen("libmupen64plus-fz.so.2", RTLD_NOW | RTLD_NOLOAD);
+                if (native) {
+                    int (*save_config)(void) = (int (*)(void))dlsym(native, "ConfigSaveFile");
+                    if (!save_config || save_config()) fputs("FZ: config export failed\n", stderr);
+                    dlclose(native);
+                } else fputs("FZ: config export unavailable\n", stderr);
+            }
+            CORE_CALL(retro_unload_game)();
             unsigned shown = colored_pictures - old_colored;
             printf("%s%s: %u frames with color\n", renderer,
                    rice_skip ? " (native frameskip enabled)" : "", shown);
             assert(glIsFramebuffer(target));
-            assert(shown > 0);
+            if (!audit_profile) assert(shown > 0);
             if (!strcmp(renderer, "Rice")) {
                 if (rice_skip && argc == 5) assert(shown < rice_full_speed_pictures);
                 else rice_full_speed_pictures = shown;
@@ -223,33 +335,43 @@ int main(int argc, char **argv)
         }
         free(rom);
     }
-    for (unsigned attempt = 0; !renderer && attempt < 2; ++attempt) {
-        frameskip = attempt == 0 ? "0" : "1";
+    for (unsigned attempt = 0; !renderer && attempt < 3; ++attempt) {
+        frameskip = attempt == 0 ? "0" : attempt == 1 ? "1" : "2";
         unsigned previous_pictures = pictures, previous_red = red_pictures;
         size_t previous_audio = audio_frames;
         unsigned char rom[8192] = {0};
         make_cartridge(rom);
+        if (attempt == 2) rom[0x3e] = 'P';
         struct retro_game_info game = {.data = rom, .size = sizeof(rom)};
-        assert(retro_load_game(&game));
+        unsigned old_shared_requests = shared_context_requests;
+        assert(CORE_CALL(retro_load_game)(&game));
+        assert(shared_context_requests == old_shared_requests + 1);
+        struct retro_system_av_info av;
+        retro_get_system_av_info(&av);
+        assert(av.geometry.base_width == 640 && av.geometry.base_height == 480);
+        assert(av.geometry.aspect_ratio == 4.0f / 3.0f);
+        assert(av.timing.fps == (attempt == 2 ? 50 : 60));
+        assert(av.timing.sample_rate == 48000);
         hw.context_reset();
-        for (unsigned i = 0; i < 12; ++i) retro_run();
+        for (unsigned i = 0; i < 12; ++i) CORE_CALL(retro_run)();
         size_t state_size = retro_serialize_size();
         void *state = malloc(state_size);
         assert(state && retro_serialize(state, state_size));
         assert(!retro_unserialize(state, 5));
         retro_reset();
-        retro_run();
+        CORE_CALL(retro_run)();
         assert(retro_unserialize(state, state_size));
-        retro_run();
+        CORE_CALL(retro_run)();
         free(state);
-        retro_unload_game();
+        CORE_CALL(retro_unload_game)();
         assert(glIsFramebuffer(target));
-        unsigned expected_pictures = attempt == 0 ? 14 : 7;
+        unsigned expected_pictures = (14 + attempt) / (attempt + 1);
         assert(pictures - previous_pictures == expected_pictures);
         assert(red_pictures - previous_red == expected_pictures);
         assert(audio_frames > previous_audio);
     }
-    retro_deinit();
+    CORE_CALL(retro_deinit)();
+    if (reference) dlclose(reference);
     glDeleteFramebuffers(1, &target);
     glDeleteRenderbuffers(1, &color);
     glDeleteRenderbuffers(1, &depth);
@@ -259,5 +381,5 @@ int main(int argc, char **argv)
     eglTerminate(display);
     printf("Libretro video callbacks: %u, new frames sent: %u, red frames: %u, stereo samples: %zu\n",
            runs, pictures, red_pictures, audio_frames);
-    assert(renderer ? runs == 2 * renderer_test_frames : runs == 28 && red_pictures > 0 && audio_frames > 0);
+    assert(reference ? pictures > 0 : renderer ? runs == (audit_profile ? 1u : 2u) * renderer_test_frames : runs == 42 && red_pictures > 0 && audio_frames > 0);
 }

@@ -32,6 +32,8 @@ cmake -S "$gfx/src" -B "$graphics_build" -DMUPENPLUSAPI=ON -DMESA=ON -DCMAKE_BUI
 cmake --build "$graphics_build" -j"$jobs"
 
 mkdir -p "$output"
+python3 generate-profiles.py "$assets/profiles/emulation.cfg" "$output"
+cp manage-profiles.py "$output/"
 cp "$core/projects/unix/libmupen64plus-fz.so.2.0.0" "$output/libmupen64plus-fz.so.2"
 cp "$rsp/projects/unix/mupen64plus-rsp-hle.so" "$output/fz-rsp-hle.so"
 cp "$graphics_build/plugin/Release/mupen64plus-video-GLideN64.so" "$output/fz-gliden64.so"
@@ -77,7 +79,8 @@ for plugin in audio input; do
     cc -std=c11 -Wall -Wextra -O2 -fPIC -shared -Wl,-z,defs -Iinclude -I"$core/src/api" \
         "$plugin.c" -o "$output/fz-$plugin.so"
 done
+python3 video-settings.py > "$output/video-settings.h"
 cc -std=c11 -Wall -Wextra -O2 -fPIC -shared -Wl,-z,defs '-Wl,-rpath,$ORIGIN' \
-    -Iinclude -I"$core/src/api" core.c -L"$output" -l:libmupen64plus-fz.so.2 -ldl \
+    -Iinclude -I"$output" -I"$core/src/api" core.c profiles.c -L"$output" -l:libmupen64plus-fz.so.2 -ldl \
     -o "$output/mupen64plus_fz_libretro.so"
 cp mupen64plus_fz_libretro.info "$output/"
